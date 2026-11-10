@@ -1,23 +1,32 @@
 package com.example.aulamobile.firebase
 
+import com.example.aulamobile.CineListaApplication
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
 /**
- * Repositório responsável pelo acesso e sincronização de dados no Firebase Firestore
- * para a lista pessoal de filmes e séries salvas do usuário autenticado.
+ * Repositório Híbrido (Room Local SQLite + Firebase Firestore Nuvem).
+ * 
+ * Funcionalidade Offline-First:
+ * - A UI lê os dados **instantaneamente** do banco de dados local **Room** (sem latência de rede).
+ * - O repositório sincroniza em segundo plano com a nuvem no **Firebase Firestore**.
  */
 class FirebaseRepository {
-    // Instâncias do Firebase Auth (para saber quem está logado) e do Firestore (banco de dados)
     private val auth = FirebaseAuth.getInstance()
     private val db = FirebaseFirestore.getInstance()
+    private val dao = CineListaApplication.instance.database.savedMovieDao()
+    private val repositoryScope = CoroutineScope(Dispatchers.IO)
 
     /**
      * Emite um Flow com o UID do usuário atual sempre que o estado da autenticação mudar.
@@ -29,59 +38,66 @@ class FirebaseRepository {
     }
 
     /**
-     * Observa em tempo real a coleção de filmes e séries salvos na conta do usuário atual no Firestore.
-     * Retorna um [Flow] contendo a lista atualizada de [SavedMovie].
+     * Observa os filmes e séries salvos.
+     * Retorna a lista vinda do banco local **Room (SQLite)** de forma instantânea
+     * e sincroniza com o **Firestore** em segundo plano.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observeSaved(): Flow<List<SavedMovie>> = authState().flatMapLatest { uid ->
         if (uid == null) {
-            // Sem usuário logado: lista vazia
+            // Se o usuário deslogar, limpa a tabela local do Room e emite lista vazia
+            repositoryScope.launch { dao.clearAll() }
             flowOf(emptyList())
         } else {
-            callbackFlow {
-                val reg = db.collection("users").document(uid).collection("movies")
-                    .addSnapshotListener { snap, err ->
-                        if (err != null) {
-                            // Erro do Firestore: encerra o Flow propagando o erro
-                            close(err)
-                            return@addSnapshotListener
+            // Sincronização em segundo plano do Firestore para o Room
+            db.collection("users").document(uid).collection("movies")
+                .addSnapshotListener { snap, err ->
+                    if (err == null && snap != null) {
+                        val cloudMovies = snap.toObjects(SavedMovie::class.java)
+                        repositoryScope.launch {
+                            dao.insertAll(cloudMovies.map { it.toEntity() })
                         }
-                        // Converte os documentos em objetos SavedMovie e emite a lista
-                        trySend(snap?.toObjects(SavedMovie::class.java).orEmpty())
                     }
-                // Remove o listener do Firestore quando o Flow for cancelado
-                awaitClose { reg.remove() }
+                }
+
+            // A interface gráfica (UI) lê diretamente do banco local Room para resposta instantânea
+            dao.observeAll().map { entities ->
+                entities.map { it.toSavedMovie() }
+            }
+        }
+    }
+
+    /** Referência para a coleção do Firestore do usuário autenticado. */
+    private fun userMoviesCollection() = db.collection("users")
+        .document(auth.currentUser!!.uid).collection("movies")
+
+    /**
+     * Salva o filme/série localmente no banco Room imediatamente e atualiza o Firestore em nuvem.
+     */
+    suspend fun save(m: SavedMovie) {
+        // 1. Salva imediatamente no banco local Room (Resposta instantânea na tela)
+        dao.insert(m.toEntity())
+
+        // 2. Sincroniza na nuvem com o Firebase Firestore
+        if (auth.currentUser != null) {
+            runCatching {
+                userMoviesCollection().document(m.id.toString()).set(m).await()
             }
         }
     }
 
     /**
-     * Referência para a coleção do Firestore do usuário autenticado
-     * (users/{uid}/movies). Usa "!!", então só deve ser chamada com usuário logado.
-     */
-    private fun userMoviesCollection() = db.collection("users")
-        .document(auth.currentUser!!.uid).collection("movies")
-
-    /**
-     * Salva ou atualiza um filme/série na coleção pessoal do usuário no Firestore.
-     * O ID do filme é usado como ID do documento, então salvar o mesmo filme de novo
-     * sobrescreve o registro existente (sem duplicar). Não faz nada se não houver usuário logado.
-     * É suspend: deve ser chamada a partir de uma coroutine.
-     */
-    suspend fun save(m: SavedMovie) {
-        if (auth.currentUser != null) {
-            userMoviesCollection().document(m.id.toString()).set(m).await()
-        }
-    }
-
-    /**
-     * Remove um filme/série da coleção pessoal do usuário no Firestore pelo seu ID.
-     * Não faz nada se não houver usuário logado.
-     * É suspend: deve ser chamada a partir de uma coroutine.
+     * Remove o filme/série localmente do banco Room imediatamente e deleta do Firestore em nuvem.
      */
     suspend fun remove(id: Int) {
+        // 1. Deleta imediatamente do banco local Room
+        dao.deleteById(id)
+
+        // 2. Deleta na nuvem do Firebase Firestore
         if (auth.currentUser != null) {
-            userMoviesCollection().document(id.toString()).delete().await()
+            runCatching {
+                userMoviesCollection().document(id.toString()).delete().await()
+            }
         }
     }
 }
