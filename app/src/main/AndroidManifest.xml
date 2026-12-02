@@ -5,7 +5,6 @@
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
-        android:name=".CineListaApplication"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -15,7 +14,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.AulaMobile">
         <activity
-            android:name=".MainActivity"
+            android:name="com.example.aulamobile.MainActivity"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.AulaMobile"

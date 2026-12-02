@@ -1,6 +1,6 @@
 package com.example.aulamobile.firebase
 
-import com.example.aulamobile.CineListaApplication
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CoroutineScope
@@ -25,7 +25,12 @@ import kotlinx.coroutines.tasks.await
 class FirebaseRepository {
     private val auth = FirebaseAuth.getInstance()
     private val db = FirebaseFirestore.getInstance()
-    private val dao = CineListaApplication.instance.database.savedMovieDao()
+    private val dao by lazy {
+        runCatching {
+            val context = FirebaseApp.getInstance().applicationContext
+            AppDatabase.getInstance(context).savedMovieDao()
+        }.getOrNull()
+    }
     private val repositoryScope = CoroutineScope(Dispatchers.IO)
 
     /**
@@ -46,23 +51,34 @@ class FirebaseRepository {
     fun observeSaved(): Flow<List<SavedMovie>> = authState().flatMapLatest { uid ->
         if (uid == null) {
             // Se o usuário deslogar, limpa a tabela local do Room e emite lista vazia
-            repositoryScope.launch { dao.clearAll() }
+            repositoryScope.launch {
+                runCatching { dao?.clearAll() }
+            }
             flowOf(emptyList())
         } else {
             // Sincronização em segundo plano do Firestore para o Room
-            db.collection("users").document(uid).collection("movies")
-                .addSnapshotListener { snap, err ->
-                    if (err == null && snap != null) {
-                        val cloudMovies = snap.toObjects(SavedMovie::class.java)
-                        repositoryScope.launch {
-                            dao.insertAll(cloudMovies.map { it.toEntity() })
+            val cloudFlow = callbackFlow {
+                val reg = db.collection("users").document(uid).collection("movies")
+                    .addSnapshotListener { snap, err ->
+                        if (err == null && snap != null) {
+                            val cloudMovies = snap.toObjects(SavedMovie::class.java)
+                            trySend(cloudMovies)
+                            repositoryScope.launch {
+                                runCatching { dao?.insertAll(cloudMovies.map { it.toEntity() }) }
+                            }
                         }
                     }
-                }
+                awaitClose { reg.remove() }
+            }
 
-            // A interface gráfica (UI) lê diretamente do banco local Room para resposta instantânea
-            dao.observeAll().map { entities ->
-                entities.map { it.toSavedMovie() }
+            // Se o Room estiver disponível, lê da tabela local Room; caso contrário, lê do Firestore
+            val localDao = dao
+            if (localDao != null) {
+                localDao.observeAll().map { entities ->
+                    entities.map { it.toSavedMovie() }
+                }
+            } else {
+                cloudFlow
             }
         }
     }
@@ -76,7 +92,7 @@ class FirebaseRepository {
      */
     suspend fun save(m: SavedMovie) {
         // 1. Salva imediatamente no banco local Room (Resposta instantânea na tela)
-        dao.insert(m.toEntity())
+        runCatching { dao?.insert(m.toEntity()) }
 
         // 2. Sincroniza na nuvem com o Firebase Firestore
         if (auth.currentUser != null) {
@@ -91,7 +107,7 @@ class FirebaseRepository {
      */
     suspend fun remove(id: Int) {
         // 1. Deleta imediatamente do banco local Room
-        dao.deleteById(id)
+        runCatching { dao?.deleteById(id) }
 
         // 2. Deleta na nuvem do Firebase Firestore
         if (auth.currentUser != null) {
